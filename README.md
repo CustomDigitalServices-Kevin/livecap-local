@@ -1,5 +1,7 @@
 # LiveCap Local
 
+Comment fonctionne l'outil : [article en français](https://www.custom-digital-services.com/blog/livecap-sous-titres-traduction-reunion-local/?utm_source=github&utm_medium=readme&utm_campaign=livecap-local) · How it works: [English article](https://www.custom-digital-services.com/en-us/blog/livecap-sous-titres-traduction-reunion-local/?utm_source=github&utm_medium=readme&utm_campaign=livecap-local)
+
 Sous-titrage et traduction temps reel (FR <-> EN) des reunions Teams, 100%
 local. Remplace Windows Live Captions par un pipeline maison : capture audio
 systeme + micro -> transcription Kyutai `stt-1b-en_fr` (moshi) -> traduction
