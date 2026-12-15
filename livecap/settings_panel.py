@@ -38,9 +38,9 @@ from livecap.translator import MAX_CONTEXT_TURNS, MODEL_CHOICES
 logger = logging.getLogger(__name__)
 
 MIN_FONT_SIZE = 10
-MAX_FONT_SIZE = 72
+MAX_FONT_SIZE = 96
 
-_LANG_LABELS = {"fr": "Francais", "en": "Anglais"}
+_LANG_LABELS = {"fr": "Français / French", "en": "Anglais / English"}
 
 STYLESHEET = """
 QFrame#settingsRoot {
@@ -90,14 +90,20 @@ class SettingsPanel(QWidget):
         context_turns: int,
         target_lang: str,
         font_size: int,
+        taskbar_fallback: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        self._taskbar_fallback = taskbar_fallback
+        if taskbar_fallback:
+            self.setWindowFlags(Qt.WindowType.Window)
+            self.setWindowTitle("LiveCap - Réglages / Settings (Alt+Tab)")
+        else:
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
         self.setStyleSheet(STYLESHEET)
 
         root = QFrame(self)
@@ -111,11 +117,14 @@ class SettingsPanel(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
 
-        title = QLabel("Reglages LiveCap")
+        title = QLabel(
+            "Revenir avec Alt+Tab / Return with Alt+Tab"
+            if taskbar_fallback else "Réglages / Settings (Ctrl+Shift+F11)"
+        )
         title.setObjectName("title")
         grid.addWidget(title, 0, 0, 1, 2)
 
-        grid.addWidget(QLabel("Modele"), 1, 0)
+        grid.addWidget(QLabel("Modèle / Model"), 1, 0)
         self.model_combo = QComboBox()
         for model_id, label, description in MODEL_CHOICES:
             self.model_combo.addItem(f"{label} - {model_id}", model_id)
@@ -131,23 +140,23 @@ class SettingsPanel(QWidget):
         self.model_hint.setWordWrap(True)
         grid.addWidget(self.model_hint, 2, 0, 1, 2)
 
-        grid.addWidget(QLabel("Contexte"), 3, 0)
+        grid.addWidget(QLabel("Contexte / Context"), 3, 0)
         self.context_spin = QSpinBox()
         self.context_spin.setRange(0, MAX_CONTEXT_TURNS)
         self.context_spin.setValue(max(0, min(context_turns, MAX_CONTEXT_TURNS)))
-        self.context_spin.setSuffix(" tours")
+        self.context_spin.setSuffix(" tours / turns")
         self.context_spin.valueChanged.connect(self.context_turns_changed.emit)
         grid.addWidget(self.context_spin, 3, 1)
 
         context_hint = QLabel(
-            "Phrases precedentes envoyees au modele. Aide surtout les termes "
-            "ambigus (board = conseil). 0 = comportement d'origine."
+            "Nombre de phrases précédentes envoyées au modèle. 0 désactive le contexte.\n"
+            "Previous sentences sent to the model. Set to 0 to disable context."
         )
         context_hint.setObjectName("hint")
         context_hint.setWordWrap(True)
         grid.addWidget(context_hint, 4, 0, 1, 2)
 
-        grid.addWidget(QLabel("Traduire vers"), 5, 0)
+        grid.addWidget(QLabel("Traduire vers / Translate to"), 5, 0)
         self.lang_combo = QComboBox()
         for lang in TARGET_LANGS:
             self.lang_combo.addItem(_LANG_LABELS.get(lang, lang), lang)
@@ -155,7 +164,7 @@ class SettingsPanel(QWidget):
         self.lang_combo.currentIndexChanged.connect(self._emit_lang)
         grid.addWidget(self.lang_combo, 5, 1)
 
-        grid.addWidget(QLabel("Taille du texte"), 6, 0)
+        grid.addWidget(QLabel("Taille du texte / Text size"), 6, 0)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(MIN_FONT_SIZE, MAX_FONT_SIZE)
         self.font_spin.setValue(max(MIN_FONT_SIZE, min(font_size, MAX_FONT_SIZE)))
@@ -163,15 +172,23 @@ class SettingsPanel(QWidget):
         self.font_spin.valueChanged.connect(self.font_size_changed.emit)
         grid.addWidget(self.font_spin, 6, 1)
 
-        reset_button = QPushButton("Reinitialiser position et taille")
+        reset_button = QPushButton("Réinitialiser la position et la taille / Reset position and size")
         reset_button.clicked.connect(self.reset_geometry_requested.emit)
         grid.addWidget(reset_button, 7, 0, 1, 2)
 
-        close_button = QPushButton("Fermer ce panneau")
-        close_button.clicked.connect(self.hide)
+        close_button = QPushButton("Réduire / Minimize" if taskbar_fallback else "Fermer / Close")
+        close_button.clicked.connect(self.close)
         grid.addWidget(close_button, 8, 0, 1, 2)
 
-        self.setFixedWidth(360)
+        self.setFixedWidth(max(420, self.minimumSizeHint().width()))
+
+    def closeEvent(self, event) -> None:
+        if self._taskbar_fallback and self.isVisible():
+            # Keep an Alt+Tab target when Windows denied the global shortcut.
+            event.ignore()
+            self.showMinimized()
+            return
+        super().closeEvent(event)
 
     @staticmethod
     def _select_by_data(combo: QComboBox, value: str) -> None:
