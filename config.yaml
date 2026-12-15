@@ -16,6 +16,8 @@ overlay:
   # top-left | top-center | top-right | bottom-left | bottom-center | bottom-right
   position: bottom-center
   font_size: 22
+  # Preserve the original point size. Use px for a literal pixel value.
+  font_size_unit: pt
   # Si true, l'overlay laisse passer les clics souris (WS_EX_TRANSPARENT).
   click_through: false
   # Nombre de segments precedents conserves a l'affichage sous la ligne active.
