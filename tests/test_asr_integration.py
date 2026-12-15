@@ -25,6 +25,7 @@ bridge incomplete frames across calls without losing or duplicating audio.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -96,6 +97,46 @@ def _transcribe_wav(asr: KyutaiStreamingAsr, wav_path: Path) -> tuple[str, float
 @pytest.fixture(scope="module")
 def asr_engine() -> KyutaiStreamingAsr:
     return KyutaiStreamingAsr(device="cuda")
+
+
+@pytest.mark.parametrize("cache_path", ["absolute", "home", "variable"])
+def test_cached_checkpoint_enables_offline_loading(tmp_path, monkeypatch, cache_path):
+    from moshi.models import loaders
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hub = Path(".cache") / "huggingface" / "hub"
+    roots = {"absolute": tmp_path, "home": Path("~"), "variable": Path("$HOME")}
+    cache = tmp_path / hub / "models--kyutai--stt-1b-en_fr"
+    snapshot = cache / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    (cache / "refs").mkdir()
+    (cache / "refs" / "main").write_text("abc")
+    (snapshot / "config.json").write_text(
+        '{"mimi_name":"audio.bin","tokenizer_name":"text.model"}'
+    )
+    for name in ("model.safetensors", "text.model"):
+        (snapshot / name).write_bytes(b"cached")
+    monkeypatch.setenv("HF_HUB_CACHE", str(roots[cache_path] / hub))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+
+    def inspect_load(repo, **paths):
+        assert os.environ["HF_HUB_OFFLINE"] == ("1" if complete else "0")
+        if complete:
+            assert paths["mimi_weights"] == snapshot / "audio.bin"
+            assert paths["moshi_weights"] == snapshot / "model.safetensors"
+            assert paths["tokenizer"] == snapshot / "text.model"
+            assert paths["config_path"] == snapshot / "config.json"
+        else:
+            assert paths == {}
+        raise StopIteration
+
+    monkeypatch.setattr(loaders.CheckpointInfo, "from_hf_repo", inspect_load)
+    for complete in (False, True):
+        if complete:
+            (snapshot / "audio.bin").write_bytes(b"cached")
+        with pytest.raises(StopIteration):
+            KyutaiStreamingAsr(device="cpu")
 
 
 def test_linear_resampler_matches_whole_signal_reference() -> None:
