@@ -1,7 +1,7 @@
 """Tests for livecap.translator: nominal, timeout, coalescence, health/autostart.
 
 Uses a local mock Ollama HTTP server (http.server.ThreadingHTTPServer on an
-OS-assigned port) that fakes /api/tags and /api/chat -- no dependency on a
+OS-assigned port) that fakes /api/tags, /api/generate and /api/chat -- no dependency on a
 real Ollama install for these unit tests. The one exception is
 test_translate_text_live_ollama_latency, which talks to a REAL local Ollama
 instance if one is reachable (skipped otherwise) to satisfy the PRD's
@@ -14,6 +14,7 @@ import json
 import threading
 import time
 import unittest.mock
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Iterator
 
@@ -31,7 +32,7 @@ from livecap.translator import (
 
 
 class _MockOllamaServer(ThreadingHTTPServer):
-    """Minimal fake of the two Ollama endpoints this module calls.
+    """Minimal fake of the Ollama endpoints this module calls.
 
     Behavior is driven by plain attributes set by each test:
         tags_up: bool -- whether GET /api/tags answers 200 or is refused.
@@ -41,6 +42,8 @@ class _MockOllamaServer(ThreadingHTTPServer):
     """
 
     tags_up: bool = True
+    missing_model: str | None = None
+    truncated_path: str | None = None
     chat_delay_s: float = 0.0
     chat_response_fn: Callable[[dict], str] = staticmethod(
         lambda body: "mock translation"
@@ -50,6 +53,9 @@ class _MockOllamaServer(ThreadingHTTPServer):
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self.received_chat_requests = []
+        self.tag_requests = 0
+        self.load_requests = []
+        self.models = []
 
     def handle_error(self, request: object, client_address: object) -> None:
         # A client that already timed out (test_translator_thread_timeout_*)
@@ -67,20 +73,40 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/api/tags":
-            if self.server.tags_up:
-                self._reply_json(200, {"models": []})
+            self.server.tag_requests += 1
+            if self.path == self.server.truncated_path:
+                self._reply_truncated()
+            elif self.server.tags_up:
+                self._reply_json(200, {"models": self.server.models})
             else:
                 self.send_error(503)
         else:
             self.send_error(404)
 
+    def _reply_truncated(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "13")
+        self.end_headers()
+        self.wfile.write(b'{"done":')
+        self.close_connection = True
+
     def do_POST(self) -> None:
-        if self.path != "/api/chat":
+        if self.path not in ("/api/chat", "/api/generate"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
+        if self.path == self.server.truncated_path:
+            self._reply_truncated()
+            return
+        if self.path == "/api/generate":
+            self.server.load_requests.append(body)
+            self.send_error(404)
+            return
         self.server.received_chat_requests.append(body)
+        if body["model"] == self.server.missing_model:
+            self.send_error(404)
+            return
         if self.server.chat_delay_s:
             time.sleep(self.server.chat_delay_s)
         content = self.server.chat_response_fn(body)
@@ -324,10 +350,12 @@ def test_ensure_ollama_running_raises_when_ollama_missing(
         raise FileNotFoundError("ollama not on PATH")
 
     monkeypatch.setattr("livecap.translator.subprocess.Popen", _missing_popen)
-    with pytest.raises(OllamaUnavailableError, match="introuvable"):
+    with pytest.raises(OllamaUnavailableError, match="introuvable") as error:
         ensure_ollama_running(
             tags_url="http://127.0.0.1:1/api/tags", poll_interval=0.01, max_attempts=1
         )
+    assert "Install or start Ollama" in str(error.value)
+    assert "retry automatically" in str(error.value)
 
 
 def test_ensure_ollama_running_recovers_after_autostart(
@@ -359,12 +387,187 @@ def test_ensure_ollama_running_raises_after_exhausting_attempts(
     monkeypatch.setattr(
         "livecap.translator.subprocess.Popen", lambda *a, **k: unittest.mock.Mock()
     )
-    with pytest.raises(OllamaUnavailableError, match="ne repond toujours pas"):
+    with pytest.raises(OllamaUnavailableError, match="ne répond toujours pas") as error:
         ensure_ollama_running(
             tags_url=ollama_mock.tags_url,  # type: ignore[attr-defined]
             poll_interval=0.01,
             max_attempts=2,
         )
+    assert "Check the installation" in str(error.value)
+    assert "retry automatically" in str(error.value)
+
+
+@pytest.mark.parametrize("bind", ["http://0.0.0.0:{port}/", "[::]:{port}", "http://[::]:{port}/"])
+def test_wildcard_host_uses_loopback_on_configured_port(ollama_mock, monkeypatch, bind):
+    monkeypatch.setenv("OLLAMA_HOST", bind.format(port=ollama_mock.server_port))
+    output = make_ui_queue()
+    thread = TranslatorThread(make_segment_queue(), output, "fr")
+    thread.prepare()
+    assert thread._tags_url == ollama_mock.tags_url
+    assert thread._chat_url == ollama_mock.chat_url
+    thread._translate_and_publish(_segment("Hello.", "en"))
+    assert output.get_nowait().text == "mock translation"
+
+
+def test_wildcard_host_starts_stopped_ollama(ollama_mock, monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11434")
+    ollama_mock.tags_up = False
+
+    def start_server(command, **kwargs):
+        assert command == ["ollama", "serve"]
+        ollama_mock.tags_up = True
+        return unittest.mock.Mock()
+
+    monkeypatch.setattr("livecap.translator.subprocess.Popen", start_server)
+    thread = TranslatorThread(
+        make_segment_queue(), make_ui_queue(), "fr",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    assert ollama_mock.tags_up
+    assert not thread.transcription_only
+    thread._translate_and_publish(_segment("Hello.", "en"))
+    assert ollama_mock.received_chat_requests[0]["model"] == thread.model
+
+
+def test_ollama_recovery_retries_on_next_eligible_segment(ollama_mock, monkeypatch, caplog):
+    ollama_mock.tags_up = False
+    monkeypatch.setattr(
+        "livecap.translator.subprocess.Popen", unittest.mock.Mock(side_effect=FileNotFoundError)
+    )
+    output = make_ui_queue()
+    thread = TranslatorThread(
+        make_segment_queue(), output, "fr",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    assert thread.transcription_only
+    assert "Transcription seule" in caplog.text
+    thread._translate_and_publish(_segment("First.", "en"))
+    assert output.get_nowait().text == ""
+    ollama_mock.tags_up = True
+    thread._translate_and_publish(_segment("Second.", "en"))
+    assert output.get_nowait().text == "mock translation"
+    assert not thread.transcription_only
+    assert not ollama_mock.load_requests
+
+
+def test_tags_checked_on_model_change_not_per_sentence(ollama_mock):
+    output = make_ui_queue()
+    thread = TranslatorThread(
+        make_segment_queue(), output, "fr",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    checks = ollama_mock.tag_requests
+    assert checks == 1
+    ollama_mock.tags_up = False
+    for text in ("First.", "Second."):
+        thread._translate_and_publish(_segment(text, "en"))
+        assert output.get_nowait().text == "mock translation"
+    assert ollama_mock.tag_requests == checks
+    ollama_mock.tags_up = True
+    ollama_mock.models = [{"name": "alias", "remote_model": "remote"}]
+    with pytest.raises(ValueError, match="distant.*remote"):
+        thread.set_model("alias")
+    assert ollama_mock.tag_requests == checks + 1
+    ollama_mock.models = [{"name": thread.model, "remote_host": "remote"}]
+    with pytest.raises(ValueError, match="distant.*remote"):
+        translate_text("Third.", "fr", chat_url=ollama_mock.chat_url.replace("127.0.0.1", "localhost"))
+    assert ollama_mock.tag_requests == checks + 2
+    assert len(ollama_mock.received_chat_requests) == 2
+
+
+def test_unavailable_ollama_recommends_selected_model(ollama_mock, caplog, monkeypatch):
+    ollama_mock.tags_up = False
+    monkeypatch.setattr("livecap.translator.subprocess.Popen", unittest.mock.Mock())
+    monkeypatch.setattr(
+        "livecap.translator.ensure_ollama_running",
+        partial(ensure_ollama_running, poll_interval=0.01, max_attempts=1),
+    )
+    thread = TranslatorThread(
+        make_segment_queue(), make_ui_queue(), "fr", model="qwen3:14b-q4_K_M",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    assert "ollama pull qwen3:14b-q4_K_M" in caplog.text
+    assert "ollama pull qwen3:4b-instruct" not in caplog.text
+
+
+@pytest.mark.parametrize("endpoint", ["/api/tags", "/api/chat"])
+def test_truncated_http_response_preserves_original(ollama_mock, caplog, endpoint):
+    ollama_mock.truncated_path = endpoint
+    output = make_ui_queue()
+    thread = TranslatorThread(
+        make_segment_queue(), output, "fr",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    if endpoint == "/api/tags":
+        assert thread.transcription_only
+        assert "Transcription seule" in caplog.text
+        assert "Transcription only" in caplog.text
+    segment = _segment("Hello.", "en")
+    thread._translate_and_publish(segment)
+    result = output.get_nowait()
+    assert result.source == segment
+    assert result.text == ""
+    assert thread.transcription_only
+    assert "Transcription seule" in caplog.text
+    assert "Transcription only" in caplog.text
+
+
+def test_model_change_retries_after_missing_model(ollama_mock):
+    segments, output = make_segment_queue(), make_ui_queue()
+    thread = TranslatorThread(
+        segments, output, "fr", model="qwen3:14b-q4_K_M", poll_timeout=0.02,
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    ollama_mock.missing_model = "qwen3:14b-q4_K_M"
+    ollama_mock.models = [{"name": "qwen3:4b-instruct"}]
+    thread.prepare()
+    thread.start()
+    try:
+        segments.put(_segment("First.", "en"))
+        assert output.get(timeout=2).text == ""
+        assert thread.transcription_only
+        thread.set_model("qwen3:4b-instruct")
+        segments.put(_segment("Second.", "en"))
+        assert output.get(timeout=2).text == "mock translation"
+        assert not thread.transcription_only
+        assert [req["model"] for req in ollama_mock.received_chat_requests] == [
+            "qwen3:14b-q4_K_M", "qwen3:4b-instruct",
+        ]
+        assert not ollama_mock.load_requests
+    finally:
+        thread.stop()
+        thread.join(timeout=2)
+
+
+def test_prepare_validates_model_without_loading_weights(ollama_mock):
+    thread = TranslatorThread(
+        make_segment_queue(), make_ui_queue(), "fr", model="local:4b",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    thread.prepare()
+    assert ollama_mock.tag_requests == 1
+    assert not ollama_mock.load_requests
+    assert not ollama_mock.received_chat_requests
+    assert not thread.transcription_only
+
+
+def test_invalid_model_inventory_announces_transcription_only(ollama_mock, caplog):
+    ollama_mock.models = [None]
+    thread = TranslatorThread(
+        make_segment_queue(), make_ui_queue(), "fr",
+        chat_url=ollama_mock.chat_url, tags_url=ollama_mock.tags_url,
+    )
+    thread.prepare()
+    assert thread.transcription_only
+    assert "Invalid Ollama response" in caplog.text
+    assert "Transcription seule" in caplog.text
+    assert not ollama_mock.received_chat_requests
 
 
 # --- Live integration (real Ollama) -----------------------------------------
@@ -375,8 +578,8 @@ def test_ensure_ollama_running_raises_after_exhausting_attempts(
 )
 def test_translate_text_live_ollama_latency() -> None:
     """PRD acceptance: latence mediane < 500 ms pour la traduction (POC 2026-07-18)."""
-    # Warmup excluded from the measured stats (first call pays model load).
-    translate_text("Hello, this is a warmup.", "fr")
+    # The first chat request loads the model and is excluded from the median.
+    assert translate_text("Hello, this is a warmup.", "fr")
     segments = [
         "Good morning everyone, thank you for joining this meeting.",
         "Can you confirm the data migration schedule before the end of the month?",
@@ -564,3 +767,97 @@ def test_changing_target_lang_clears_history(ollama_mock: _MockOllamaServer) -> 
 
     thread.set_target_lang("en")
     assert thread._history == []
+
+
+@pytest.mark.parametrize("endpoint", ["chat_url", "tags_url"])
+def test_thread_rejects_remote_endpoints(endpoint):
+    with pytest.raises(ValueError, match="distant.*remote"):
+        TranslatorThread(make_segment_queue(), make_ui_queue(), "fr",
+                         **{endpoint: "http://example.org:11434/api/chat"})
+
+
+def test_transcription_only_notice_survives_error_log_level(ollama_mock, monkeypatch, caplog, capsys):
+    import logging
+
+    def missing_ollama(*args, **kwargs):
+        raise FileNotFoundError("ollama")
+
+    ollama_mock.tags_up = False
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.setattr("livecap.translator.subprocess.Popen", missing_ollama)
+    thread = TranslatorThread(make_segment_queue(), make_ui_queue(), "fr",
+                              tags_url=ollama_mock.tags_url)
+    with caplog.at_level(logging.ERROR):
+        thread.prepare()
+    assert thread.transcription_only
+    notice = capsys.readouterr().err
+    assert "Transcription seule" in notice
+    assert "Transcription only" in notice
+    assert "Install or start Ollama" in notice
+    assert "retry automatically" in notice
+
+
+def test_unavailable_ollama_still_publishes_original(monkeypatch, caplog):
+    def missing_ollama(*args, **kwargs):
+        raise FileNotFoundError("ollama")
+
+    monkeypatch.setattr("livecap.translator.subprocess.Popen", missing_ollama)
+    segments, output = make_segment_queue(), make_ui_queue()
+    segment = _segment("Hello.", "en")
+    segments.put(segment)
+    thread = TranslatorThread(segments, output, "fr", poll_timeout=0.02,
+                              tags_url="http://127.0.0.1:1/api/tags")
+    thread.prepare()
+    assert thread.transcription_only
+    thread.start()
+    try:
+        result = output.get(timeout=4)
+        assert result.source is segment
+        assert result.text == ""
+        assert "Transcription seule" in caplog.text
+        assert "Transcription only" in caplog.text
+    finally:
+        thread.stop()
+        thread.join(timeout=1)
+
+
+def test_enabling_context_during_request_keeps_current_translation(ollama_mock):
+    thread = TranslatorThread(make_segment_queue(), make_ui_queue(), "fr",
+                              chat_url=ollama_mock.chat_url)
+
+    def enable_history(body):
+        thread.set_context_turns(1)
+        return "Bonjour."
+
+    ollama_mock.chat_response_fn = enable_history
+    thread._translate_and_publish(_segment("Hello.", "en"))
+    thread._translate_and_publish(_segment("Next.", "en"))
+    messages = ollama_mock.received_chat_requests[-1]["messages"]
+    assert messages[1:] == [
+        {"role": "user", "content": "Hello."},
+        {"role": "assistant", "content": "Bonjour."},
+        {"role": "user", "content": "Next."},
+    ]
+
+
+def test_language_change_during_request_discards_old_context(ollama_mock):
+    thread = TranslatorThread(make_segment_queue(), make_ui_queue(), "fr",
+                              chat_url=ollama_mock.chat_url, context_turns=2)
+
+    def switch_language(body):
+        thread.set_target_lang("en")
+        return "Bonjour."
+
+    ollama_mock.chat_response_fn = switch_language
+    thread._translate_and_publish(_segment("Hello.", "en"))
+    assert thread.target_lang == "en"
+    thread._translate_and_publish(_segment("Merci.", "fr"))
+    messages = ollama_mock.received_chat_requests[-1]["messages"]
+    assert [item["role"] for item in messages] == ["system", "user"]
+
+
+def test_direct_translation_rejects_remote_alias(ollama_mock):
+    ollama_mock.models = [{"model": "alias:latest", "remote_host": "remote"}]
+    with pytest.raises(ValueError, match="distant.*remote"):
+        translate_text("Hello", "fr", chat_url=ollama_mock.chat_url, model="alias")
+    assert ollama_mock.received_chat_requests == []
