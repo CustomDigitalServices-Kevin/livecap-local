@@ -196,4 +196,5 @@ def test_cli_input_wav_no_overlay_exits_zero(tmp_path: Path) -> None:
     )
     logger.info("CLI stdout/stderr:\n%s", proc.stderr)
     assert proc.returncode == 0, f"exit code {proc.returncode}, stderr:\n{proc.stderr}"
-    assert "Termine." in proc.stderr
+    assert "Terminé / Done." in proc.stderr
+    assert "en version originale / originals" in proc.stderr
