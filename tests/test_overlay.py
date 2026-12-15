@@ -8,7 +8,7 @@ import queue
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QFontMetrics, QKeySequence
+from PyQt6.QtGui import QFont, QFontMetrics, QKeySequence, QShortcut
 
 from livecap.config import OverlayConfig
 from livecap.contract import TranscriptSegment, TranslatedSegment, make_ui_queue
@@ -253,6 +253,22 @@ def _fill(overlay: Overlay, ui_q: "queue.Queue[TranslatedSegment]", count: int) 
     overlay._poll_ui_queue()
 
 
+def test_transcription_notice_leaves_latest_caption_visible_in_one_line(qtbot):
+    from livecap.translator import TRANSCRIPTION_ONLY_MESSAGE
+
+    ui = make_ui_queue()
+    overlay = Overlay(_config(font_size=29), ui)
+    qtbot.addWidget(overlay)
+    overlay._manual_size = (240, 60)
+    overlay.set_status(TRANSCRIPTION_ONLY_MESSAGE)
+    assert overlay._render_lines[0].text == TRANSCRIPTION_ONLY_MESSAGE
+    ui.put(_translated("Bonjour", "", lang="fr"))
+    overlay._poll_ui_queue()
+    assert overlay._visible_lines == 1
+    assert overlay._wrapped_lines[overlay._scroll_offset].text == "Bonjour"
+    overlay.shutdown()
+
+
 def test_overlay_keeps_long_history_and_caps_visible_lines(qtbot: object) -> None:
     """With a large history the panel stops growing and scrolls instead."""
     ui_q = make_ui_queue()
@@ -360,6 +376,14 @@ def test_overlay_close_button_and_grip_are_inside_the_panel(qtbot: object) -> No
     overlay.shutdown()
 
 
+def test_window_close_also_requests_application_exit(qtbot):
+    overlay = Overlay(_config(), make_ui_queue())
+    qtbot.addWidget(overlay)
+    overlay.show()
+    with qtbot.waitSignal(overlay.close_requested):
+        overlay.close()
+
+
 def test_overlay_request_close_emits_signal(qtbot: object) -> None:
     ui_q = make_ui_queue()
     overlay = Overlay(_config(), ui_q, poll_interval_ms=20)
@@ -462,14 +486,107 @@ def test_clicking_gear_does_not_start_a_drag(qtbot: object) -> None:
     overlay.shutdown()
 
 
+def test_windows_settings_hotkey_leaves_altgr_s_available(monkeypatch):
+    from unittest.mock import Mock
+    from livecap import overlay
+
+    windll = Mock()
+    windll.user32.RegisterHotKey.return_value = 0
+    monkeypatch.setattr(overlay.sys, "platform", "win32")
+    monkeypatch.setattr(overlay.ctypes, "windll", windll, raising=False)
+    hotkey = overlay._SettingsHotkey(Mock())
+    # MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, VK_F11
+    windll.user32.RegisterHotKey.assert_called_once_with(None, hotkey.hotkey_id, 0x4006, 0x7A)
+
+
+@pytest.mark.parametrize("click_through", [False, True])
+def test_settings_shortcut_requests_panel(qtbot, click_through):
+    overlay = Overlay(_config(click_through=click_through), make_ui_queue())
+    qtbot.addWidget(overlay)
+    keys = overlay.findChildren(QShortcut)
+    assert QKeySequence("Ctrl+Alt+S") not in [s.key() for s in keys]
+    shortcuts = [s for s in keys if s.key() == QKeySequence("Ctrl+Shift+F11")]
+    assert len(shortcuts) == 1
+    assert shortcuts[0].context() == Qt.ShortcutContext.ApplicationShortcut
+    with qtbot.waitSignal(overlay.settings_requested):
+        shortcuts[0].activated.emit()
+    overlay.shutdown()
+
+
+@pytest.mark.parametrize("click_through", [False, True])
+def test_click_through_handles_windows_settings_message(qtbot, click_through):
+    from ctypes import addressof, wintypes
+
+    overlay = Overlay(_config(click_through=click_through), make_ui_queue())
+    qtbot.addWidget(overlay)
+    assert overlay._hotkey is not None
+    message = wintypes.MSG()
+    message.message = 0x0312  # WM_HOTKEY
+    message.wParam = overlay._hotkey.hotkey_id
+    with qtbot.waitSignal(overlay.settings_requested):
+        overlay._hotkey.nativeEventFilter(b"windows_dispatcher_MSG", addressof(message))
+    overlay.shutdown()
+
+
+def test_shipped_font_keeps_legacy_size_without_user_settings(qtbot):
+    from pathlib import Path
+    from PyQt6.QtGui import QFontInfo
+    from livecap.config import load_config
+
+    base = Path(__file__).resolve().parents[1] / "config.yaml"
+    overlay = Overlay(load_config(base, overrides_path=None).overlay, make_ui_queue())
+    qtbot.addWidget(overlay)
+    expected = QFontInfo(QFont("Segoe UI", 22, QFont.Weight.Bold)).pixelSize()
+    assert overlay._font.pixelSize() == expected
+    overlay.shutdown()
+
+
+def test_unmarked_config_preserves_points_and_explicit_pixels_are_literal(qtbot, tmp_path):
+    from pathlib import Path
+    from PyQt6.QtGui import QFontInfo
+    from livecap.config import load_config
+
+    base = Path(__file__).resolve().parents[1] / "config.yaml"
+    original = base.read_text(encoding="utf-8").replace("  font_size_unit: pt\n", "")
+    path = tmp_path / "custom.yaml"
+    for unit, size in (("", QFontInfo(QFont("Segoe UI", 30, QFont.Weight.Bold)).pixelSize()),
+                       ("\n  font_size_unit: px", 30)):
+        path.write_text(original.replace("font_size: 22", "font_size: 30" + unit), encoding="utf-8")
+        overlay = Overlay(load_config(path, overrides_path=None).overlay, make_ui_queue())
+        qtbot.addWidget(overlay)
+        assert overlay._font.pixelSize() == size
+        overlay.shutdown()
+
+
+def test_saved_point_size_keeps_visible_height_after_upgrade(qtbot, tmp_path):
+    from PyQt6.QtGui import QFontInfo
+    from livecap.config import load_config, save_settings_override
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parents[1] / "config.yaml"
+    saved = tmp_path / "settings.local.yaml"
+    saved.write_text("overlay:\n  font_size: 30\n", encoding="utf-8")
+    overlay = Overlay(load_config(base, saved).overlay, make_ui_queue())
+    qtbot.addWidget(overlay)
+    size = QFontInfo(QFont("Segoe UI", 30, QFont.Weight.Bold)).pixelSize()
+    assert overlay._font.pixelSize() == size
+    save_settings_override({"overlay": {"font_size": size}}, saved, base)
+    reopened = Overlay(load_config(base, saved).overlay, make_ui_queue())
+    qtbot.addWidget(reopened)
+    assert reopened._font.pixelSize() == size
+    overlay.shutdown()
+    reopened.shutdown()
+
+
 def test_set_font_size_updates_font_and_config(qtbot: object) -> None:
     ui_q = make_ui_queue()
     overlay = Overlay(_config(font_size=22), ui_q, poll_interval_ms=20)
     qtbot.addWidget(overlay)  # type: ignore[attr-defined]
 
+    assert overlay._font.pixelSize() == 22
     overlay.set_font_size(34)
 
-    assert overlay._font.pointSize() == 34
+    assert overlay._font.pixelSize() == 34
     # config.font_size pilote l'epaisseur du contour dans paintEvent: il doit suivre.
     assert overlay._config.font_size == 34
     overlay.shutdown()
@@ -600,7 +717,10 @@ def test_scroll_counts_wrapped_rows_not_logical_lines(qtbot: object) -> None:
     ui_q = make_ui_queue()
     overlay = Overlay(_config(font_size=20, history=400), ui_q, poll_interval_ms=20)
     qtbot.addWidget(overlay)  # type: ignore[attr-defined]
-    _fill(overlay, ui_q, 40)
+    assert overlay._font.pixelSize() == 20
+    for i in range(40):
+        ui_q.put(_translated(f"A sentence long enough to wrap on a narrow panel {i}", f"Phrase {i}"))
+        overlay._poll_ui_queue()
 
     overlay._manual_size = (300, 200)
     overlay._relayout()
