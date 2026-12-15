@@ -42,15 +42,15 @@ import os
 # transcript (verified on this machine's POC, see CLAUDE.md gotchas).
 os.environ.setdefault("NO_TORCH_COMPILE", "1")
 
+import json
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
-
-from moshi.models import LMGen, loaders
 
 from livecap.contract import AudioChunk
 
@@ -116,6 +116,31 @@ class _LinearResampler:
         return out
 
 
+def _cached_checkpoint(repo: str) -> dict[str, Path]:
+    """Resolve the files Moshi needs from a single complete Hub snapshot."""
+    from huggingface_hub import try_to_load_from_cache
+
+    cache_dir = os.getenv("HF_HUB_CACHE")
+    if cache_dir is not None:
+        cache_dir = os.path.expandvars(os.path.expanduser(cache_dir))
+    cached = try_to_load_from_cache(repo, "config.json", cache_dir=cache_dir)
+    if not isinstance(cached, str):
+        return {}
+    config = Path(cached)
+    names = json.loads(config.read_text(encoding="utf-8"))
+    files = {
+        "moshi_weights": names.get("moshi_name", "model.safetensors"),
+        "mimi_weights": names.get("mimi_name", "tokenizer-e351c8d8-checkpoint125.safetensors"),
+        "tokenizer": names.get("tokenizer_name", "tokenizer_spm_32k_3.model"),
+        "mimi_config_path": names.get("mimi_config_name"),
+        "lora_weights": names.get("lora_name"),
+    }
+    paths = {key: config.parent / name for key, name in files.items() if name}
+    if not all(path.is_file() and path.stat().st_size for path in paths.values()):
+        return {}
+    return {"config_path": config, **paths}
+
+
 class KyutaiStreamingAsr:
     """Loads Kyutai stt-1b-en_fr once (warm) and transcribes AudioChunk streams."""
 
@@ -127,7 +152,13 @@ class KyutaiStreamingAsr:
     ) -> None:
         self.device = torch.device(device)
         logger.info("loading Kyutai STT checkpoint %s", hf_repo)
-        checkpoint_info = loaders.CheckpointInfo.from_hf_repo(hf_repo)
+        paths = _cached_checkpoint(hf_repo)
+        if paths:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+        from moshi.models import LMGen, loaders
+
+        # Explicit paths also bypass HEAD when the Hub read its flags at import.
+        checkpoint_info = loaders.CheckpointInfo.from_hf_repo(hf_repo, **paths)
         self.mimi = checkpoint_info.get_mimi(device=self.device)
         self.text_tokenizer = checkpoint_info.get_text_tokenizer()
         lm = checkpoint_info.get_moshi(device=self.device, dtype=torch.bfloat16)
