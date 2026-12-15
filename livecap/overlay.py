@@ -38,15 +38,19 @@ README.md).
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import queue
+import sys
+from ctypes import wintypes
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QAbstractNativeEventFilter, QPoint, QPointF, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
+    QFontInfo,
     QFontMetrics,
     QGuiApplication,
     QKeySequence,
@@ -85,8 +89,46 @@ MIN_HEIGHT_PX = 60
 DEFAULT_PAUSE_SHORTCUT = "Ctrl+Alt+P"
 DEFAULT_RESET_POSITION_SHORTCUT = "Ctrl+Alt+R"
 DEFAULT_QUIT_SHORTCUT = "Ctrl+Alt+Q"
+DEFAULT_SETTINGS_SHORTCUT = "Ctrl+Shift+F11"
 DEFAULT_POLL_INTERVAL_MS = 50
 FALLBACK_SCREEN_RECT = QRect(0, 0, 1920, 1080)  # used only if no screen is reported
+
+
+class _SettingsHotkey(QAbstractNativeEventFilter):
+    """Receive WM_HOTKEY on the Qt thread even with no focusable overlay."""
+
+    hotkey_id = 0x4C43
+
+    def __init__(self, request):
+        super().__init__()
+        self.request = request
+        self.registered = False
+        if sys.platform == "win32":
+            # MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, VK_F11. Leave AltGr for typing.
+            self.registered = ctypes.windll.user32.RegisterHotKey(
+                None, self.hotkey_id, 0x4006, 0x7A
+            )
+            if self.registered:
+                QGuiApplication.instance().installNativeEventFilter(self)
+            else:
+                logger.warning(
+                    "Ctrl+Maj+F11 indisponible, utilisez Alt+Tab / "
+                    "Ctrl+Shift+F11 unavailable, use Alt+Tab"
+                )
+
+    def nativeEventFilter(self, event_type, message):
+        if bytes(event_type) in (b"windows_dispatcher_MSG", b"windows_generic_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam == self.hotkey_id:
+                self.request()
+                return True, 0
+        return False, 0
+
+    def close(self):
+        if self.registered:
+            QGuiApplication.instance().removeNativeEventFilter(self)
+            ctypes.windll.user32.UnregisterHotKey(None, self.hotkey_id)
+            self.registered = False
 
 
 def compute_geometry(
@@ -169,9 +211,7 @@ def wrap_text(text: str, metrics: QFontMetrics, max_width: int) -> list[str]:
 class Overlay(QWidget):
     """Borderless always-on-top subtitle overlay. See module docstring."""
 
-    #: Emitted when the user asks to close the overlay (X button or quit
-    #: shortcut). main.py connects it to QApplication.quit so the whole
-    #: pipeline shuts down through the existing aboutToQuit handler.
+    #: All window close paths, including Alt+F4, must end the event loop.
     #: Closing the widget is NOT relied on to end the process: Qt only
     #: auto-quits on "the last visible primary window"
     #: (https://doc.qt.io/qt-6/qguiapplication.html#quitOnLastWindowClosed-prop),
@@ -202,6 +242,7 @@ class Overlay(QWidget):
         # scrolled and painted (see _relayout).
         self._wrapped_lines: list[_RenderLine] = []
         self._paused = False
+        self._status = ""
         # Scroll state: _scroll_offset is the index of the first VISIBLE render
         # line. _stick_to_bottom keeps the newest segment in view until the user
         # scrolls up; scrolling back to the bottom re-arms the auto-follow.
@@ -234,7 +275,19 @@ class Overlay(QWidget):
             Qt.WidgetAttribute.WA_ShowWithoutActivating, config.click_through
         )
 
-        self._font = QFont("Segoe UI", config.font_size, QFont.Weight.Bold)
+        self._font = QFont("Segoe UI")
+        self._font.setWeight(QFont.Weight.Bold)
+        if config.legacy_points:
+            self._font.setPointSize(config.font_size)
+            self._config = replace(
+                config, font_size=QFontInfo(self._font).pixelSize(), legacy_points=False
+            )
+        self._font.setPixelSize(self._config.font_size)
+
+        self._settings_shortcut = QShortcut(QKeySequence(DEFAULT_SETTINGS_SHORTCUT), self)
+        self._settings_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._settings_shortcut.activated.connect(self.settings_requested.emit)
+        self._hotkey = _SettingsHotkey(self.settings_requested.emit)
 
         self._pause_shortcut = QShortcut(QKeySequence(pause_shortcut), self)
         # ApplicationShortcut rather than the default WindowShortcut: a
@@ -269,6 +322,14 @@ class Overlay(QWidget):
     def shutdown(self) -> None:
         """Stop the polling timer. Call before closing/destroying the widget."""
         self._timer.stop()
+        self._hotkey.close()
+
+    def set_status(self, message: str) -> None:
+        if self._status == message:
+            return
+        self._status = message
+        self._relayout()
+        self.update()
 
     def _poll_ui_queue(self) -> None:
         if self._paused:
@@ -299,6 +360,8 @@ class Overlay(QWidget):
 
     def _build_render_lines(self) -> list[_RenderLine]:
         lines: list[_RenderLine] = []
+        if self._status:
+            lines.append(_RenderLine(self._status, QColor(TRANSLATION_COLOR)))
         for seg, alpha in self._iter_display_segments():
             vo_color = QColor(VO_COLOR)
             vo_color.setAlpha(alpha)
@@ -398,9 +461,9 @@ class Overlay(QWidget):
         """Change the subtitle font size live (settings panel)."""
         if font_size <= 0:
             raise ValueError("font_size doit etre un entier > 0")
-        if font_size == self._font.pointSize():
+        if font_size == self._font.pixelSize():
             return
-        self._font = QFont("Segoe UI", font_size, QFont.Weight.Bold)
+        self._font.setPixelSize(font_size)
         # OUTLINE_WIDTH_RATIO is applied to config.font_size in paintEvent, so
         # the config object has to follow or the outline would keep the old
         # thickness. OverlayConfig is frozen, hence the replacement.
@@ -411,7 +474,6 @@ class Overlay(QWidget):
     def request_close(self) -> None:
         """Ask the host application to shut down, then hide the overlay."""
         logger.info("Fermeture demandee depuis l'overlay")
-        self.close_requested.emit()
         self.close()
 
     def close_button_rect(self) -> QRect:
@@ -625,3 +687,4 @@ class Overlay(QWidget):
 
     def closeEvent(self, event: object) -> None:  # noqa: ARG002 (Qt override signature)
         self.shutdown()
+        self.close_requested.emit()

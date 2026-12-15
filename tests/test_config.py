@@ -72,6 +72,12 @@ def test_parse_config_target_lang_en() -> None:
     assert parse_config(raw).target_lang == "en"
 
 
+@pytest.mark.parametrize("model", ["name:cloud", "name-cloud", " NAME:CLOUD "])
+def test_config_rejects_cloud_models(model):
+    with pytest.raises(ConfigError, match="distant.*remote"):
+        parse_config({**VALID_RAW, "translation": {"model": model}})
+
+
 def test_parse_config_mic_none() -> None:
     raw = _with_override("devices", "mic", "none")
     assert parse_config(raw).devices.mic == "none"

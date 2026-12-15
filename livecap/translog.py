@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime as _dt
 import logging
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from types import TracebackType
 
@@ -84,15 +85,23 @@ class TranscriptLogger:
 
     def log(self, segment: TranslatedSegment) -> None:
         """Append one TranslatedSegment. No-op if disabled or not open."""
+        self.log_many((segment,))
+
+    def log_many(self, segments: Iterable[TranslatedSegment]) -> None:
+        """Flush pending originals together when cancellation interrupts translation."""
         if not self._enabled or self._file is None:
             return
         stamp = _dt.datetime.now().strftime(_LINE_TIME_FORMAT)
-        source = segment.source
-        with self._lock:
-            self._file.write(f"[{stamp}] ({source.lang}) {source.text}\n")
+        lines = []
+        for segment in segments:
+            source = segment.source
+            lines.append(f"[{stamp}] ({source.lang}) {source.text}\n")
             if segment.text:
-                self._file.write(f"           -> {segment.text}\n")
-            self._file.flush()
+                lines.append(f"           -> {segment.text}\n")
+        with self._lock:
+            if lines and self._file is not None:
+                self._file.write("".join(lines))
+                self._file.flush()
 
     def close(self) -> None:
         """Close the transcript file. No-op if disabled or not open. Idempotent."""

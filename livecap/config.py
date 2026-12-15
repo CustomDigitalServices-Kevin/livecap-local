@@ -23,7 +23,7 @@ import yaml
 
 # livecap.translator owns the model catalogue and the context cap; it imports
 # only livecap.contract, so importing it here creates no cycle.
-from livecap.translator import MAX_CONTEXT_TURNS
+from livecap.translator import MAX_CONTEXT_TURNS, validate_model
 from livecap.translator import MODEL as DEFAULT_MODEL
 
 OVERLAY_POSITIONS = (
@@ -58,6 +58,7 @@ class OverlayConfig:
     font_size: int
     click_through: bool
     history: int
+    legacy_points: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,7 @@ def _parse_overlay(raw: dict[str, Any]) -> OverlayConfig:
         font_size=font_size,
         click_through=click_through,
         history=history,
+        legacy_points=raw.get("font_size_unit", "pt") == "pt",
     )
 
 
@@ -135,6 +137,10 @@ def _parse_translation(raw: dict[str, Any]) -> TranslationConfig:
 
     if not isinstance(model, str) or not model:
         raise ConfigError("translation.model doit etre une chaine non vide")
+    try:
+        validate_model(model)
+    except ValueError as exc:
+        raise ConfigError(f"translation.model: {exc}") from exc
     if (
         not isinstance(context_turns, int)
         or isinstance(context_turns, bool)
@@ -229,6 +235,9 @@ def load_config(
             with override_file.open("r", encoding="utf-8") as f:
                 overrides = yaml.safe_load(f)
             if isinstance(overrides, dict):
+                overlay = overrides.get("overlay")
+                if isinstance(overlay, dict) and "font_size" in overlay:
+                    overlay.setdefault("font_size_unit", "pt")
                 raw = _deep_merge(raw, overrides)
             elif overrides is not None:
                 raise ConfigError(f"{override_file} n'est pas une table YAML valide")
@@ -260,6 +269,8 @@ def save_settings_override(
             existing = loaded
 
     merged = _deep_merge(existing, settings)
+    if "font_size" in settings.get("overlay", {}):
+        merged["overlay"]["font_size_unit"] = "px"
     # Validate before writing, so a bad value can never persist into a file
     # that would then break the next startup.
     with Path(base_path).open("r", encoding="utf-8") as f:
