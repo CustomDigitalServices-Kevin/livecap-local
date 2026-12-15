@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import threading
 import time
 from typing import Any
 
@@ -470,6 +471,57 @@ def test_audio_capture_start_opens_loopback_and_mic_streams() -> None:
     assert capture._mixer_thread is None
 
 
+def test_shutdown_bounds_blocked_device_stop(monkeypatch):
+    import main
+
+    pa = FakePyAudio(loopback_device=LOOPBACK_DEVICE)
+    pipeline = main.Pipeline()
+    pipeline.capture = AudioCapture(
+        DevicesConfig(loopback="auto", mic="none"), make_audio_queue(),
+        pyaudio_module=FakePyAudioModule(pa),
+    )
+    pipeline.capture.start()
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_stop():
+        entered.set()
+        release.wait(10)
+
+    monkeypatch.setattr(pa.streams[0], "stop_stream", blocked_stop)
+    shutdown = threading.Thread(target=pipeline.shutdown, daemon=True)
+    shutdown.start()
+    try:
+        assert entered.wait(2)
+        shutdown.join(timeout=4)
+        assert not shutdown.is_alive()
+    finally:
+        release.set()
+        shutdown.join(timeout=2)
+
+
+def test_shutdown_retains_late_mixer_error(monkeypatch):
+    import main
+
+    pa = FakePyAudio(loopback_device=LOOPBACK_DEVICE)
+    pipeline = main.Pipeline()
+    capture = AudioCapture(
+        DevicesConfig(loopback="auto", mic="none"), make_audio_queue(),
+        pyaudio_module=FakePyAudioModule(pa),
+    )
+    pipeline.capture = capture
+
+    def fail_on_stop():
+        capture._stop_event.wait(5)
+        raise RuntimeError("late mixer failure")
+
+    monkeypatch.setattr(capture, "_mixer_loop", fail_on_stop)
+    capture.start()
+    pipeline.check_errors()
+    pipeline.shutdown()
+    with pytest.raises(RuntimeError, match="late mixer failure"):
+        pipeline.check_errors()
+
+
 def test_audio_capture_mic_none_config_opens_loopback_only() -> None:
     pa = FakePyAudio(loopback_device=LOOPBACK_DEVICE, mic_device=MIC_DEVICE)
     pyaudio_mod = FakePyAudioModule(pa)
@@ -523,6 +575,33 @@ def test_audio_capture_loopback_absent_raises_and_cleans_up() -> None:
         capture.start()
     assert pa.terminated is True
     assert capture._started is False
+
+
+def test_mixer_orders_chunks_when_monotonic_clock_repeats(monkeypatch):
+    audio_q = make_audio_queue()
+    capture = AudioCapture(DevicesConfig(loopback="auto", mic="none"), audio_q, block_ms=10)
+    now = 15856.531
+    readings = iter((now, now, now, 15856.578))
+
+    def supply_block(_timeout):
+        nonlocal now
+        reading = next(readings, None)
+        if reading is None:
+            capture._stop_event.set()
+            return
+        now = reading
+        capture._loop_buffer = np.ones(160, dtype=np.float32)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        patch.setattr(capture._stop_event, "wait", supply_block)
+        capture._mixer_loop()
+
+    assert audio_q.qsize() == 4
+    first, second, third, fourth = [audio_q.get_nowait().timestamp for _ in range(4)]
+    assert first == 15856.531
+    assert first < second < third < fourth
+    assert fourth == 15856.578
 
 
 def test_audio_capture_pushes_mixed_chunks_with_monotonic_timestamps() -> None:
