@@ -38,11 +38,11 @@ Design notes not obvious from the code alone:
   shared between the feeder and AsrSegmenterThread, not a sentinel smuggled
   through ``audio_q`` -- ``audio_q`` stays strictly ``Queue[AudioChunk]``
   per CONTRACT.md. The same flush code path also runs on Ctrl+C/window
-  close in live mode, so trailing speech is never lost on shutdown either.
+  close. Finalized sources still awaiting translation are logged on cancellation.
 - Ctrl+C under a running Qt event loop: CPython only delivers a signal
   between bytecode instructions, and Qt's C++ event loop blocks there
   indefinitely. The fix is the standard documented idiom -- a short-period
-  QTimer with a no-op Python callback forces the interpreter back into
+  QTimer polling the pipeline forces the interpreter back into
   bytecode regularly so the SIGINT handler actually runs. See
   https://machinekoder.com/how-to-not-shoot-yourself-in-the-foot-using-python-qt/
   and https://riverbankcomputing.com/pipermail/pyqt/2015-March/035673.html.
@@ -61,6 +61,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 # Must be set before any torch/moshi import. livecap/asr.py already sets
 # this (os.environ.setdefault) as soon as it is imported, but main.py is the
@@ -83,6 +84,7 @@ from livecap.capture import (
 from livecap.config import ConfigError, LiveCapConfig, load_config
 from livecap.contract import (
     AudioChunk,
+    PipelineThread,
     TranscriptSegment,
     TranslatedSegment,
     make_audio_queue,
@@ -90,23 +92,15 @@ from livecap.contract import (
     make_ui_queue,
 )
 from livecap.segmenter import Segmenter
-from livecap.translator import OllamaUnavailableError, TranslatorThread
+from livecap.translator import TRANSCRIPTION_ONLY_MESSAGE, RemoteOllamaError, TranslatorThread
 from livecap.translog import TranscriptLogger
 
 logger = logging.getLogger("livecap.main")
 
 DEFAULT_CONFIG_PATH = "config.yaml"
-STAGE_JOIN_TIMEOUT_S = 5.0
+STAGE_JOIN_TIMEOUT_S = 0.6  # Cancellation only. File completion has no deadline.
 DRAIN_POLL_INTERVAL_S = 0.05
-# Generous ceiling for "wait until segment_q/ui_q empties" in --input-wav
-# mode: must comfortably exceed one Ollama translation call
-# (TRANSLATE_TIMEOUT_S = 5s in livecap/translator.py) plus scheduling slack.
-DRAIN_TIMEOUT_S = 8.0
 PARTIAL_QUEUE_MAXSIZE = 8
-# Generous ceiling to wait for AsrSegmenterThread.ready (cold model load +
-# CUDA JIT warm-up measured at 2-5 s on RTX 5080; a producer starting before
-# this drops audio into a full audio_q -- see AsrSegmenterThread docstring).
-ASR_READY_TIMEOUT_S = 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +111,7 @@ ASR_READY_TIMEOUT_S = 60.0
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="main.py",
-        description="LiveCap Local -- sous-titrage et traduction temps reel 100% local.",
+        description="Sous-titres et traduction sur cet ordinateur / On-device captions and translation",
     )
     parser.add_argument(
         "--config",
@@ -164,7 +158,7 @@ class PipelineMetrics:
 
     ``first_segment_to_translation_ms`` is the PRD/task-6-requested latency:
     time between the first stabilized TranscriptSegment reaching segment_q
-    and the first TranslatedSegment reaching ui_q. ``None`` until both have
+    and the first nonempty translation reaching ui_q. ``None`` until both have
     happened at least once.
     """
 
@@ -172,6 +166,9 @@ class PipelineMetrics:
     first_translation_at: float | None = None
     segments_seen: int = 0
     translations_seen: int = 0
+    originals_seen: int = 0
+    # Keep finalized sources until logged, including the in-flight HTTP request.
+    pending: dict[int, TranscriptSegment] = field(default_factory=dict)
 
     @property
     def first_segment_to_translation_ms(self) -> float | None:
@@ -194,7 +191,7 @@ class PipelineResult:
 # ---------------------------------------------------------------------------
 
 
-class AsrSegmenterThread(threading.Thread):
+class AsrSegmenterThread(PipelineThread):
     """Consumes audio_q, runs KyutaiStreamingAsr + Segmenter, produces
     TranscriptSegment onto segment_q.
 
@@ -221,7 +218,7 @@ class AsrSegmenterThread(threading.Thread):
         poll_timeout: float = 0.1,
         end_of_stream: threading.Event | None = None,
     ) -> None:
-        super().__init__(name="AsrSegmenterThread", daemon=True)
+        super().__init__(target=self._work, name="AsrSegmenterThread", daemon=True)
         self._audio_q = audio_q
         self._segment_q = segment_q
         self._metrics = metrics
@@ -241,7 +238,7 @@ class AsrSegmenterThread(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
-    def run(self) -> None:
+    def _work(self) -> None:
         asr = KyutaiStreamingAsr(device=self._device)
         segmenter = Segmenter(on_partial=self._on_partial)
         self.ready.set()
@@ -252,7 +249,11 @@ class AsrSegmenterThread(threading.Thread):
                 except queue.Empty:
                     if self._stop_event.is_set():
                         break
-                    if self._end_of_stream is not None and self._end_of_stream.is_set():
+                    if (
+                        self._end_of_stream is not None
+                        and self._end_of_stream.is_set()
+                        and self._audio_q.empty()
+                    ):
                         break
                     continue
                 self._process_tokens(asr.push_chunk(chunk), segmenter)
@@ -265,7 +266,7 @@ class AsrSegmenterThread(threading.Thread):
             if final is not None:
                 self._publish(final)
         finally:
-            logger.info("AsrSegmenterThread arrete proprement.")
+            logger.info("Reconnaissance terminée / Recognition stopped")
 
     def _process_tokens(self, tokens: list[AsrToken], segmenter: Segmenter) -> None:
         for token in tokens:
@@ -277,15 +278,64 @@ class AsrSegmenterThread(threading.Thread):
         if self._metrics.first_final_segment_at is None:
             self._metrics.first_final_segment_at = time.monotonic()
         self._metrics.segments_seen += 1
-        try:
-            self._segment_q.put(segment, timeout=self._poll_timeout)
-        except queue.Full:
-            logger.warning("segment_q pleine, segment perdu: %r", segment.text)
+        self._metrics.pending[id(segment)] = segment
+        while not self._stop_event.is_set():
+            try:
+                self._segment_q.put(segment, timeout=self._poll_timeout)
+                return
+            except queue.Full:
+                continue
 
 
 # ---------------------------------------------------------------------------
 # --input-wav feeder (bypasses AudioCapture, per the PRD)
 # ---------------------------------------------------------------------------
+
+
+def _check_wav_extent(path: Path) -> None:
+    # libsndfile can silently clip a declared data chunk to the available frames.
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        header = stream.read(12)
+        if header[:4] == b"riff":
+            # Wave64 stores the total file size after its 16-byte RIFF identifier.
+            stream.seek(16)
+            if int.from_bytes(stream.read(8), "little") > size:
+                raise ValueError("Wave64 tronqué / Truncated Wave64")
+            return
+        if header[:4] not in (b"RIFF", b"RIFX", b"RF64") or header[8:] != b"WAVE":
+            return  # Leave other containers to libsndfile.
+        # eSpeak NG leaves both placeholder lengths in its 44-byte stdout header.
+        if header[:8] == b"RIFF\x24\xf0\xff\x7f":
+            stream.seek(36)
+            if stream.read(8) == b"data\x00\xf0\xff\x7f":
+                return
+            stream.seek(12)
+        order = "big" if header[:4] == b"RIFX" else "little"
+        # FFmpeg cannot backfill RIFF and data sizes on a non-seekable pipe.
+        streamed = header[:8] == b"RIFF\xff\xff\xff\xff"
+        end = size if streamed else 8 + int.from_bytes(header[4:8], order)
+        rf64_data_size = None
+        if header[:4] == b"RF64":
+            ds64 = stream.read(24)
+            if len(ds64) < 24 or ds64[:4] != b"ds64" or int.from_bytes(ds64[4:8], order) < 28:
+                raise ValueError("En-tête RF64 invalide / Invalid RF64 header")
+            end = 8 + int.from_bytes(ds64[8:16], order)
+            rf64_data_size = int.from_bytes(ds64[16:24], order)
+            stream.seek(12)
+        if end > size:
+            raise ValueError("WAV tronqué / Truncated WAV")
+        while stream.tell() + 8 <= end:
+            chunk = stream.read(8)
+            length = int.from_bytes(chunk[4:], order)
+            if chunk[:4] == b"data":
+                if streamed and length == 0xFFFFFFFF:
+                    return
+                if rf64_data_size is not None:
+                    length = rf64_data_size
+            if len(chunk) != 8 or stream.tell() + length > size:
+                raise ValueError("Bloc WAV tronqué / Truncated WAV chunk")
+            stream.seek(length + length % 2, 1)
 
 
 def chunk_wav_file(wav_path: str | Path, block_ms: int = BLOCK_MS) -> list[AudioChunk]:
@@ -300,6 +350,8 @@ def chunk_wav_file(wav_path: str | Path, block_ms: int = BLOCK_MS) -> list[Audio
     """
     samples, sample_rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
     samples = np.asarray(samples, dtype=np.float32)
+    if samples.size == 0:
+        raise OSError(f"WAV sans audio / WAV contains no audio: {wav_path}")
     if samples.ndim > 1:
         samples = samples.mean(axis=1).astype(np.float32)
     if sample_rate != TARGET_RATE:
@@ -315,7 +367,7 @@ def chunk_wav_file(wav_path: str | Path, block_ms: int = BLOCK_MS) -> list[Audio
     return chunks
 
 
-class WavFeederThread(threading.Thread):
+class WavFeederThread(PipelineThread):
     """Pushes chunk_wav_file(wav_path) onto audio_q, then sets end_of_stream.
 
     Runs as fast as the bounded audio_q allows (blocking put, providing
@@ -331,15 +383,25 @@ class WavFeederThread(threading.Thread):
         audio_q: "queue.Queue[AudioChunk]",
         end_of_stream: threading.Event,
         *,
-        put_timeout: float = 2.0,
+        put_timeout: float = 0.1,
     ) -> None:
-        super().__init__(name="WavFeederThread", daemon=True)
+        super().__init__(target=self._work, name="WavFeederThread", daemon=True)
+        self._stop_event = threading.Event()
         self._wav_path = wav_path
         self._audio_q = audio_q
         self._end_of_stream = end_of_stream
         self._put_timeout = put_timeout
 
-    def run(self) -> None:
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _work(self) -> None:
+        try:
+            self._feed()
+        finally:
+            self._end_of_stream.set()
+
+    def _feed(self) -> None:
         chunks = chunk_wav_file(self._wav_path)
         logger.info(
             "Wav %s decoupe en %d chunks de %d ms.",
@@ -348,11 +410,14 @@ class WavFeederThread(threading.Thread):
             BLOCK_MS,
         )
         for chunk in chunks:
-            try:
-                self._audio_q.put(chunk, timeout=self._put_timeout)
-            except queue.Full:
-                logger.warning("audio_q pleine et non vidangeable : chunk wav perdu")
-        self._end_of_stream.set()
+            while not self._stop_event.is_set():
+                try:
+                    self._audio_q.put(chunk, timeout=self._put_timeout)
+                    break
+                except queue.Full:
+                    continue
+            else:
+                return
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +425,7 @@ class WavFeederThread(threading.Thread):
 # ---------------------------------------------------------------------------
 
 
-class UiFanoutThread(threading.Thread):
+class UiFanoutThread(PipelineThread):
     """Sole consumer of the real ui_q: logs the transcript and re-publishes
     each TranslatedSegment onto overlay_ui_q (if the overlay is enabled).
 
@@ -378,11 +443,11 @@ class UiFanoutThread(threading.Thread):
         overlay_ui_q: "queue.Queue[TranslatedSegment] | None" = None,
         poll_timeout: float = 0.1,
     ) -> None:
-        super().__init__(name="UiFanoutThread", daemon=True)
+        super().__init__(target=self._work, name="UiFanoutThread", daemon=True)
         self._ui_q = ui_q
         self._transcript_logger = transcript_logger
         self._metrics = metrics
-        self._overlay_ui_q = overlay_ui_q
+        self._forward = _make_bounded_putter(overlay_ui_q) if overlay_ui_q is not None else None
         self._poll_timeout = poll_timeout
         self._stop_event = threading.Event()
         self.collected: list[TranslatedSegment] = []
@@ -390,25 +455,34 @@ class UiFanoutThread(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
-    def run(self) -> None:
+    def _work(self) -> None:
+        # Keep all file operations on the daemon, including cancellation cleanup.
+        with self._transcript_logger:
+            self._drain()
+            self._transcript_logger.log_many(
+                TranslatedSegment(source, "", 0.0) for source in self._metrics.pending.copy().values()
+            )
+        logger.info("Journalisation terminée / Logging stopped")
+
+    def _drain(self) -> None:
         while True:
             try:
                 segment = self._ui_q.get(timeout=self._poll_timeout)
             except queue.Empty:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() and self._ui_q.empty():
                     break
                 continue
-            if self._metrics.first_translation_at is None:
-                self._metrics.first_translation_at = time.monotonic()
-            self._metrics.translations_seen += 1
+            if segment.text.strip():
+                if self._metrics.first_translation_at is None:
+                    self._metrics.first_translation_at = time.monotonic()
+                self._metrics.translations_seen += 1
+            else:
+                self._metrics.originals_seen += 1
             self.collected.append(segment)
             self._transcript_logger.log(segment)
-            if self._overlay_ui_q is not None:
-                try:
-                    self._overlay_ui_q.put_nowait(segment)
-                except queue.Full:
-                    logger.warning("overlay_ui_q pleine, segment non affiche")
-        logger.info("UiFanoutThread arrete proprement.")
+            self._metrics.pending.pop(id(segment.source), None)
+            if self._forward is not None:
+                self._forward(segment)
 
 
 # ---------------------------------------------------------------------------
@@ -417,13 +491,13 @@ class UiFanoutThread(threading.Thread):
 # ---------------------------------------------------------------------------
 
 
-def _make_bounded_putter(q: "queue.Queue[str]") -> Callable[[str], None]:
-    """Drop-oldest putter for partial_q, mirroring AudioCapture._push's
-    policy in livecap/capture.py: a stale partial line is worse than a
-    dropped one for a *progressive* display that will be overwritten by
-    the next partial anyway."""
+_Item = TypeVar("_Item")
 
-    def _put(text: str) -> None:
+
+def _make_bounded_putter(q: queue.Queue[_Item]) -> Callable[[_Item], None]:
+    """Keep the most recent display items even when the overlay is paused."""
+
+    def _put(text: _Item) -> None:
         try:
             q.put_nowait(text)
         except queue.Full:
@@ -549,8 +623,17 @@ def _wire_settings_panel(overlay, translator_thread, config):
         model=config.translation.model,
         context_turns=config.translation.context_turns,
         target_lang=config.target_lang,
-        font_size=config.overlay.font_size,
+        font_size=overlay._font.pixelSize(),
+        taskbar_fallback=not overlay._hotkey.registered and (
+            sys.platform == "win32" or config.overlay.click_through
+        ),
     )
+    # A legacy point size may fall outside either end of the pixel range.
+    pixels = overlay._font.pixelSize()
+    panel.font_spin.setRange(
+        min(pixels, panel.font_spin.minimum()), max(pixels, panel.font_spin.maximum())
+    )
+    panel.font_spin.setValue(pixels)
 
     def persist() -> None:
         try:
@@ -565,7 +648,19 @@ def _wire_settings_panel(overlay, translator_thread, config):
             )
 
     def on_model(model: str) -> None:
-        translator_thread.set_model(model)
+        try:
+            translator_thread.set_model(model)
+        except RemoteOllamaError as exc:
+            from PyQt6.QtCore import QSignalBlocker
+            from PyQt6.QtWidgets import QMessageBox
+
+            with QSignalBlocker(panel.model_combo):
+                panel.model_combo.setCurrentIndex(
+                    panel.model_combo.findData(translator_thread.model)
+                )
+            panel.model_hint.setText(str(exc))
+            QMessageBox.warning(panel, "LiveCap Local", str(exc))
+            return
         # The dialogue history was produced by the previous model; a different
         # model should not be primed with another one's phrasing.
         translator_thread.clear_context()
@@ -590,14 +685,18 @@ def _wire_settings_panel(overlay, translator_thread, config):
     panel.reset_geometry_requested.connect(overlay.reset_position)
 
     def toggle_panel() -> None:
-        if panel.isVisible():
-            panel.hide()
+        if panel.isVisible() and not panel.isMinimized():
+            panel.close()
         else:
+            if panel.isMinimized():
+                panel.showNormal()
             panel.show_next_to(overlay)
+            panel.activateWindow()
+            panel.model_combo.setFocus()
 
     overlay.settings_requested.connect(toggle_panel)
     # Qt.Tool popups are not closed by the app quitting on their own.
-    overlay.close_requested.connect(panel.close)
+    overlay.close_requested.connect(panel.hide)
     return panel
 
 
@@ -613,46 +712,133 @@ class Pipeline:
 
     def __init__(self) -> None:
         self.capture: AudioCapture | None = None
+        self._capture_shutdown: PipelineThread | None = None
         self.wav_feeder: WavFeederThread | None = None
         self.asr_thread: AsrSegmenterThread | None = None
         self.translator_thread: TranslatorThread | None = None
         self.fanout_thread: UiFanoutThread | None = None
         self.transcript_logger: TranscriptLogger | None = None
+        self.metrics = PipelineMetrics()
         self._shutdown_lock = threading.Lock()
         self._shutdown_done = False
+
+    def configure(
+        self,
+        config: LiveCapConfig,
+        wav_path: str | Path | None,
+        device: str,
+        *,
+        overlay_ui_q: queue.Queue[TranslatedSegment] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+    ) -> None:
+        if wav_path is not None:
+            if not Path(wav_path).is_file():
+                raise FileNotFoundError(f"WAV introuvable / WAV not found: {wav_path}")
+            try:
+                _check_wav_extent(Path(wav_path))
+                info = sf.info(str(wav_path))
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise OSError(f"WAV illisible / Unreadable WAV: {wav_path} ({exc})") from exc
+            if info.frames <= 0:
+                raise OSError(f"WAV sans audio / WAV contains no audio: {wav_path}")
+
+        audio_q = make_audio_queue()
+        segment_q = make_segment_queue()
+        ui_q = make_ui_queue()
+        self.translator_thread = TranslatorThread(
+            segment_q, ui_q, target_lang=config.target_lang,
+            model=config.translation.model, context_turns=config.translation.context_turns,
+            live=wav_path is None,
+        )
+        # Keep the initial Ollama availability check interruptible.
+        preparation = PipelineThread(
+            target=self.translator_thread.prepare, name="OllamaPreparation", daemon=True
+        )
+        preparation.start()
+        while preparation.is_alive():
+            preparation.join(timeout=DRAIN_POLL_INTERVAL_S)
+        if preparation.error is not None:
+            raise preparation.error
+        self.transcript_logger = TranscriptLogger(config.log_transcript)
+        self.fanout_thread = UiFanoutThread(
+            ui_q, self.transcript_logger, self.metrics, overlay_ui_q=overlay_ui_q
+        )
+        end_of_stream = None
+        if wav_path is None:
+            self.capture = AudioCapture(config.devices, audio_q)
+        else:
+            end_of_stream = threading.Event()
+            self.wav_feeder = WavFeederThread(wav_path, audio_q, end_of_stream)
+        self.asr_thread = AsrSegmenterThread(
+            audio_q, segment_q, self.metrics, device=device,
+            end_of_stream=end_of_stream, on_partial=on_partial,
+        )
+        self._producer_started = False
+
+    def start(self) -> None:
+        self.fanout_thread.start()
+        self.translator_thread.start()
+        self.asr_thread.start()
+
+    def check_errors(self) -> None:
+        for stage in (
+            self.wav_feeder, self.asr_thread, self.translator_thread,
+            self.fanout_thread, self.capture, self._capture_shutdown,
+        ):
+            if stage is not None and stage.error is not None:
+                raise RuntimeError(f"{type(stage).__name__}: {stage.error}") from stage.error
+
+    def advance(self) -> bool:
+        """Poll from Python or Qt. Only a terminated producer can signal completion."""
+        self.check_errors()
+        if not self._producer_started and self.asr_thread.ready.is_set():
+            if self.wav_feeder is not None:
+                self.wav_feeder.start()
+            else:
+                self.capture.start()
+            self._producer_started = True
+
+        if self.wav_feeder is None or not self._producer_started:
+            return False
+        if self.wav_feeder.is_alive() or self.asr_thread.is_alive():
+            return False
+        self.translator_thread.finish()
+        if self.translator_thread.is_alive():
+            return False
+        self.fanout_thread.stop()
+        if self.fanout_thread.is_alive():
+            return False
+        self.check_errors()
+        return True
 
     def shutdown(self) -> None:
         with self._shutdown_lock:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
-        logger.info("Arret du pipeline en cours...")
         if self.capture is not None:
-            self.capture.stop()
-        if self.wav_feeder is not None:
-            self.wav_feeder.join(timeout=STAGE_JOIN_TIMEOUT_S)
-        if self.asr_thread is not None:
-            self.asr_thread.stop()
-            self.asr_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-            if self.asr_thread.is_alive():
-                logger.warning(
-                    "AsrSegmenterThread n'a pas rejoint dans le delai imparti."
-                )
-        if self.translator_thread is not None:
-            self.translator_thread.stop()
-            self.translator_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-            if self.translator_thread.is_alive():
-                logger.warning(
-                    "TranslatorThread n'a pas rejoint dans le delai imparti."
-                )
-        if self.fanout_thread is not None:
-            self.fanout_thread.stop()
-            self.fanout_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-            if self.fanout_thread.is_alive():
-                logger.warning("UiFanoutThread n'a pas rejoint dans le delai imparti.")
-        if self.transcript_logger is not None:
+            # A device driver may block indefinitely in stop_stream or terminate.
+            self._capture_shutdown = PipelineThread(
+                target=self.capture.stop, name="CaptureShutdown", daemon=True
+            )
+            self._capture_shutdown.start()
+        for stage in (
+            self.wav_feeder, self.asr_thread, self.translator_thread, self.fanout_thread,
+            self._capture_shutdown,
+        ):
+            if stage is None or (isinstance(stage, threading.Thread) and stage.ident is None):
+                continue
+            if stage is not self._capture_shutdown:
+                stage.stop()
+            timeout = 3.0 if stage is self.fanout_thread else STAGE_JOIN_TIMEOUT_S
+            stage.join(timeout=timeout if stage.is_alive() else None)
+            if stage.is_alive():
+                logger.warning("Arrêt différé / Still stopping: %s", stage.name)
+        # An unopened or already stopped fan-out cannot be holding the file lock.
+        if self.transcript_logger is not None and (
+            self.fanout_thread is None or not self.fanout_thread.is_alive()
+        ):
             self.transcript_logger.close()
-        logger.info("Pipeline arrete proprement, aucun thread zombie attendu.")
 
 
 def _wait_until_empty(q: "queue.Queue", timeout: float) -> bool:
@@ -680,57 +866,18 @@ def run_input_wav_pipeline(
     verification of --input-wav against the real overlay is a separate,
     independent code path, run_with_overlay() below.
     """
-    audio_q = make_audio_queue()
-    segment_q = make_segment_queue()
-    ui_q = make_ui_queue()
-    metrics = PipelineMetrics()
-    transcript_logger = TranscriptLogger(config.log_transcript)
-    transcript_logger.open()
-
-    end_of_stream = threading.Event()
-    asr_thread = AsrSegmenterThread(
-        audio_q,
-        segment_q,
-        metrics,
-        device=device,
-        end_of_stream=end_of_stream,
-    )
-    translator_thread = TranslatorThread(
-        segment_q,
-        ui_q,
-        target_lang=config.target_lang,
-        model=config.translation.model,
-        context_turns=config.translation.context_turns,
-    )
-    fanout_thread = UiFanoutThread(ui_q, transcript_logger, metrics)
-    wav_feeder = WavFeederThread(wav_path, audio_q, end_of_stream)
-
-    asr_thread.start()
-    translator_thread.start()
-    fanout_thread.start()
-    if not asr_thread.ready.wait(timeout=ASR_READY_TIMEOUT_S):
-        logger.warning(
-            "AsrSegmenterThread pas pret apres %.0f s, feeding quand meme (risque de perte audio).",
-            ASR_READY_TIMEOUT_S,
-        )
-    wav_feeder.start()
-
-    wav_feeder.join(timeout=STAGE_JOIN_TIMEOUT_S)
-    asr_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-    if not _wait_until_empty(segment_q, DRAIN_TIMEOUT_S):
-        logger.warning("segment_q non vidangee dans le delai imparti.")
-    translator_thread.stop()
-    translator_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-    if not _wait_until_empty(ui_q, DRAIN_TIMEOUT_S):
-        logger.warning("ui_q non vidangee dans le delai imparti.")
-    fanout_thread.stop()
-    fanout_thread.join(timeout=STAGE_JOIN_TIMEOUT_S)
-    transcript_logger.close()
-
+    pipeline = Pipeline()
+    pipeline.configure(config, wav_path, device)
+    try:
+        pipeline.start()
+        while not pipeline.advance():
+            time.sleep(DRAIN_POLL_INTERVAL_S)
+    finally:
+        pipeline.shutdown()
     return PipelineResult(
-        metrics=metrics,
-        transcript_path=transcript_logger.path,
-        translated_segments=fanout_thread.collected,
+        metrics=pipeline.metrics,
+        transcript_path=pipeline.transcript_logger.path,
+        translated_segments=pipeline.fanout_thread.collected,
     )
 
 
@@ -745,99 +892,73 @@ def run_with_overlay(
 
     LiveOverlay = _build_live_overlay_class()
 
-    audio_q = make_audio_queue()
-    segment_q = make_segment_queue()
-    ui_q = make_ui_queue()
-    overlay_ui_q = make_ui_queue()
+    overlay_ui_q = make_ui_queue(maxsize=max(32, config.overlay.history + 1))
     partial_q: "queue.Queue[str]" = queue.Queue(maxsize=PARTIAL_QUEUE_MAXSIZE)
-    metrics = PipelineMetrics()
-
-    transcript_logger = TranscriptLogger(config.log_transcript)
-    transcript_logger.open()
-
-    pipeline = Pipeline()
-    pipeline.transcript_logger = transcript_logger
-
-    end_of_stream = threading.Event() if input_wav else None
     on_partial = _make_bounded_putter(partial_q)
-    asr_thread = AsrSegmenterThread(
-        audio_q,
-        segment_q,
-        metrics,
+    pipeline = Pipeline()
+    pipeline.configure(
+        config, input_wav, device, overlay_ui_q=overlay_ui_q,
         on_partial=on_partial,
-        device=device,
-        end_of_stream=end_of_stream,
     )
-    translator_thread = TranslatorThread(
-        segment_q,
-        ui_q,
-        target_lang=config.target_lang,
-        model=config.translation.model,
-        context_turns=config.translation.context_turns,
-    )
-    fanout_thread = UiFanoutThread(
-        ui_q, transcript_logger, metrics, overlay_ui_q=overlay_ui_q
-    )
-
-    pipeline.asr_thread = asr_thread
-    pipeline.translator_thread = translator_thread
-    pipeline.fanout_thread = fanout_thread
-
-    if input_wav:
-        pipeline.wav_feeder = WavFeederThread(input_wav, audio_q, end_of_stream)
-    else:
-        pipeline.capture = AudioCapture(config.devices, audio_q)
-
     app = QApplication.instance() or QApplication(sys.argv[:1])
     overlay = LiveOverlay(config.overlay, overlay_ui_q, partial_q)
+    if pipeline.translator_thread.transcription_only:
+        overlay.set_status(TRANSCRIPTION_ONLY_MESSAGE)
+    settings_panel = _wire_settings_panel(overlay, pipeline.translator_thread, config)
+    overlay.close_requested.connect(app.quit)
 
-    def _shutdown_and_quit(*_args: object) -> None:
-        pipeline.shutdown()
-        app.quit()
+    interrupted = False
+    finished = False
+    failure = None
 
-    # SIGINT-under-Qt idiom (see module docstring for the source citations):
-    # a short no-op QTimer keeps the interpreter ticking through bytecode so
-    # Python's own SIGINT handler actually gets to run.
-    signal.signal(signal.SIGINT, lambda *_: _shutdown_and_quit())
-    sigint_pump = QTimer()
-    sigint_pump.timeout.connect(lambda: None)
-    sigint_pump.start(200)
+    def interrupt(*_args: object) -> None:
+        nonlocal interrupted
+        interrupted = True
 
-    app.aboutToQuit.connect(pipeline.shutdown)
-    # The overlay's X button / Ctrl+Alt+Q must tear down the whole pipeline,
-    # not just hide the window (the capture and ASR threads are not owned by
-    # Qt and would otherwise keep the process alive).
-    overlay.close_requested.connect(_shutdown_and_quit)
-    settings_panel = _wire_settings_panel(overlay, translator_thread, config)
+    def show_overlay() -> None:
+        overlay.show()
+        if settings_panel._taskbar_fallback:
+            overlay.settings_requested.emit()
 
-    asr_thread.start()
-    translator_thread.start()
-    fanout_thread.start()
-    # Wait for the model to finish loading before starting either audio
-    # producer: starting earlier fills the bounded audio_q and drops audio
-    # (see AsrSegmenterThread.ready docstring -- found while integrating
-    # WavFeederThread against a real GPU run).
-    if not asr_thread.ready.wait(timeout=ASR_READY_TIMEOUT_S):
-        logger.warning(
-            "AsrSegmenterThread pas pret apres %.0f s, demarrage de la capture quand meme (risque de perte audio).",
-            ASR_READY_TIMEOUT_S,
-        )
+    def poll() -> None:
+        nonlocal failure, finished
+        try:
+            overlay.set_status(
+                TRANSCRIPTION_ONLY_MESSAGE if pipeline.translator_thread.transcription_only else ""
+            )
+            if interrupted:
+                settings_panel.hide()
+                app.quit()
+            elif not finished and pipeline.advance():
+                on_partial("")  # A paused overlay may still hold the final partial.
+                pipeline.shutdown()
+                finished = True
+            elif input_wav is None and pipeline._producer_started and not overlay.isVisible():
+                show_overlay()
+        except Exception as exc:
+            failure = exc
+            settings_panel.hide()
+            app.quit()
 
+    previous = signal.signal(signal.SIGINT, interrupt)
+    timer = QTimer()
+    timer.timeout.connect(poll)
     try:
-        if pipeline.capture is not None:
-            pipeline.capture.start()
-    except CaptureError as exc:
-        logger.error("Capture audio impossible: %s", exc)
+        pipeline.start()
+        if input_wav is not None:
+            show_overlay()
+        timer.start(int(DRAIN_POLL_INTERVAL_S * 1000))
+        exit_code = app.exec()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        timer.stop()
+        settings_panel.hide()
+        overlay.shutdown()
         pipeline.shutdown()
-        return 1
-
-    if pipeline.wav_feeder is not None:
-        pipeline.wav_feeder.start()
-
-    overlay.show()
-    exit_code = app.exec()
-    pipeline.shutdown()  # idempotent: no-op if aboutToQuit already ran it
-    return exit_code
+    if failure is not None:
+        raise failure
+    pipeline.check_errors()
+    return 130 if interrupted else exit_code
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -854,33 +975,31 @@ def run(argv: list[str] | None = None) -> int:
         logger.error("Configuration invalide (%s): %s", args.config, exc)
         return 1
 
-    if args.no_overlay:
-        if not args.input_wav:
-            logger.error(
-                "--no-overlay exige --input-wav (pas de mode headless live pour l'instant)."
-            )
-            return 1
-        try:
-            result = run_input_wav_pipeline(config, args.input_wav, device=args.device)
-        except OllamaUnavailableError as exc:
-            logger.error("Ollama indisponible: %s", exc)
-            return 1
-        logger.info(
-            "Termine. %d segments, %d traductions, latence 1er segment->1ere traduction: %s ms. Transcript: %s",
-            result.metrics.segments_seen,
-            result.metrics.translations_seen,
-            f"{result.metrics.first_segment_to_translation_ms:.1f}"
-            if result.metrics.first_segment_to_translation_ms is not None
-            else "n/a",
-            result.transcript_path,
-        )
-        return 0
-
     try:
-        return run_with_overlay(config, input_wav=args.input_wav, device=args.device)
-    except OllamaUnavailableError as exc:
-        logger.error("Ollama indisponible: %s", exc)
+        if not args.no_overlay:
+            return run_with_overlay(config, input_wav=args.input_wav, device=args.device)
+        if not args.input_wav:
+            logger.error("--no-overlay exige / requires --input-wav")
+            return 1
+        result = run_input_wav_pipeline(config, args.input_wav, device=args.device)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError, CaptureError) as exc:
+        logger.error("Échec / Failed (%s): %s", args.input_wav or "LiveCap", exc)
         return 1
+
+    logger.info(
+        "Terminé / Done. %d transcrits / transcribed, %d traduits / translated, "
+        "%d en version originale / originals. Latence / Latency: %s ms. Transcript: %s",
+        result.metrics.segments_seen,
+        result.metrics.translations_seen,
+        result.metrics.originals_seen,
+        f"{result.metrics.first_segment_to_translation_ms:.1f}"
+        if result.metrics.first_segment_to_translation_ms is not None
+        else "n/a",
+        result.transcript_path,
+    )
+    return 0
 
 
 if __name__ == "__main__":
