@@ -19,10 +19,23 @@ config.yaml schema.
 from __future__ import annotations
 
 import queue
+import threading
 from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
+
+
+class PipelineThread(threading.Thread):
+    """Keep worker failures for the pipeline owner, including startup failures."""
+
+    error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException as exc:
+            self.error = exc
 
 
 @dataclass(frozen=True)
