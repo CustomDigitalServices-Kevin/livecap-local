@@ -52,6 +52,7 @@ code alone):
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -61,7 +62,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from livecap.config import DevicesConfig
-from livecap.contract import AudioChunk
+from livecap.contract import AudioChunk, PipelineThread
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +334,8 @@ class AudioCapture:
         self._loop_buffer: NDArray[np.float32] = np.empty(0, dtype=np.float32)
         self._mic_buffer: NDArray[np.float32] = np.empty(0, dtype=np.float32)
 
-        self._mixer_thread: threading.Thread | None = None
+        self._mixer_thread: PipelineThread | None = None
+        self._mixer_error: BaseException | None = None
         self._stop_event = threading.Event()
         self._started = False
 
@@ -417,11 +419,17 @@ class AudioCapture:
             logger.info("Micro desactive par config (devices.mic=none).")
 
         self._stop_event.clear()
-        self._mixer_thread = threading.Thread(
+        self._mixer_error = None
+        self._mixer_thread = PipelineThread(
             target=self._mixer_loop, name="livecap-audio-mixer", daemon=True
         )
         self._mixer_thread.start()
         self._started = True
+
+    @property
+    def error(self) -> BaseException | None:
+        mixer = self._mixer_thread
+        return mixer.error if mixer else self._mixer_error
 
     def stop(self) -> None:
         if not self._started:
@@ -429,7 +437,9 @@ class AudioCapture:
         self._stop_event.set()
         if self._mixer_thread is not None:
             self._mixer_thread.join(timeout=2.0)
-            self._mixer_thread = None
+            if not self._mixer_thread.is_alive():
+                self._mixer_error = self._mixer_thread.error
+                self._mixer_thread = None
         for stream in (self._loopback_stream, self._mic_stream):
             if stream is None:
                 continue
@@ -488,6 +498,7 @@ class AudioCapture:
     def _mixer_loop(self) -> None:
         tick = self._block_ms / 1000.0
         next_tick = time.monotonic()
+        previous_start = -math.inf
         while not self._stop_event.is_set():
             next_tick += tick
             sleep_for = next_tick - time.monotonic()
@@ -516,6 +527,10 @@ class AudioCapture:
             )
             if mixed.size == 0:
                 continue
+            # Several mixer iterations can share one monotonic clock tick.
+            if chunk_start <= previous_start:
+                chunk_start = math.nextafter(previous_start, math.inf)
+            previous_start = chunk_start
             self._push(AudioChunk(samples=mixed, timestamp=chunk_start))
 
     def _push(self, chunk: AudioChunk) -> None:
